@@ -1,0 +1,9 @@
+fastapi==0.141.1
+uvicorn==0.52.1
+websockets==16.0
+pymongo==4.20.3
+dnspython==2.9.2
+pydantic-settings==2.15.0
+httpx==0.28.1
+cryptography==50.0.0
+argon2-cffi==25.1.0
