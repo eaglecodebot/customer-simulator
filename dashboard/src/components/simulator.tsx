@@ -1,7 +1,7 @@
 "use client";
 
 import {useState, type FormEvent} from "react";
-import {CirclePlay, ClipboardList, Monitor, Radio} from "lucide-react";
+import {CirclePlay, ClipboardList, Copy, Monitor, Radio} from "lucide-react";
 import {api, label} from "@/lib/api";
 import type {Provider, Scenario, ScenarioInput, Session} from "@/lib/types";
 import {Create, Drawer, Empty, Field, Panel, Pending, Status, Toggle, useData, type Changed, type Notify} from "./common";
@@ -65,11 +65,66 @@ function ScenarioForm({scenario, providers, changed, notify, close}: {
   </Drawer>;
 }
 
+function AttendedDraftForm({scenario, notify, close}: {scenario: Scenario; notify: Notify; close: () => void}) {
+  const [stage, setStage] = useState<"intake" | "agent">("intake");
+  const [supportMessage, setSupportMessage] = useState("");
+  const [notes, setNotes] = useState("");
+  const [reply, setReply] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function generate(event: FormEvent) {
+    event.preventDefault();
+    if (!supportMessage.trim() || busy) return;
+    setBusy(true);
+    setReply("");
+    try {
+      const result = await api<{reply: string}>("/scenarios/" + scenario.scenario_id + "/attended-draft", "POST", {
+        stage, support_message: supportMessage.trim(), customer_notes: notes.trim(),
+      });
+      setReply(result.reply);
+    } catch (error) {
+      notify((error as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <Drawer title={"Draft reply · " + scenario.name} close={close}>
+    <form className="form" onSubmit={generate}>
+      <Field label="Chat stage"><select value={stage} disabled={busy} onChange={event => {
+        setStage(event.target.value as typeof stage);
+        setReply("");
+      }}>
+        <option value="intake">Support bot or waiting for an agent</option>
+        <option value="agent">I confirmed that a human agent joined</option>
+      </select></Field>
+      <Field label="Latest support message"><textarea required rows={4} maxLength={4500} disabled={busy}
+        value={supportMessage} placeholder="Paste the latest message from the chat"
+        onChange={event => {setSupportMessage(event.target.value); setReply("");}}/></Field>
+      <Field label="Confirmed details or earlier messages (optional)"><textarea rows={3} maxLength={3500} disabled={busy}
+        value={notes} placeholder="Add facts the draft can safely use"
+        onChange={event => {setNotes(event.target.value); setReply("");}}/></Field>
+      <p className="help">Your configured AI provider receives the pasted text. Leave out passwords, codes and payment details.</p>
+      <div className="form-actions"><button className="primary" disabled={busy || !supportMessage.trim()}>
+        {busy ? "Drafting…" : "Generate draft"}
+      </button></div>
+      {reply && <>
+        <Field label="Review or edit the draft"><textarea rows={5} value={reply} onChange={event => setReply(event.target.value)}/></Field>
+        <div className="form-actions"><button type="button" className="secondary" disabled={!reply.trim()} onClick={async () => {
+          try {await navigator.clipboard.writeText(reply.trim()); notify("Draft copied.");}
+          catch {notify("Select and copy the draft from the box.", true);}
+        }}><Copy size={15}/> Copy reply</button></div>
+      </>}
+    </form>
+  </Drawer>;
+}
+
 export function Simulator({revision, changed, notify}: Props) {
   const scenarios = useData<Scenario[]>("/scenarios", revision, notify);
   const sessions = useData<Session[]>("/sessions", revision, notify);
   const providers = useData<Provider[]>("/providers", revision, notify);
   const [edit, setEdit] = useState<Scenario | "new">();
+  const [draftFor, setDraftFor] = useState<Scenario>();
   const [mode, setMode] = useState<BatchMode>("independent");
   const [scenarioId, setScenarioId] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
@@ -103,6 +158,7 @@ export function Simulator({revision, changed, notify}: Props) {
         <div><h3>{scenario.name}</h3><p>{scenario.natural_language_instruction}</p></div>
         <small>{scenario.language} · {scenario.max_messages} messages · {scenario.max_duration_minutes} min</small>
         <div className="row-actions"><button onClick={() => {setMode("independent"); setScenarioId(scenario.scenario_id);}}>Select</button>
+          <button onClick={() => setDraftFor(scenario)}>Draft reply</button>
           <button onClick={() => setEdit(scenario)}>Edit</button><button className="text-danger" onClick={() => void remove(scenario)}>Delete</button></div>
       </article>)}</div>}
     </Panel>
@@ -133,6 +189,7 @@ export function Simulator({revision, changed, notify}: Props) {
     </Panel>
     {edit && <ScenarioForm scenario={edit === "new" ? undefined : edit} providers={providers || []}
       changed={changed} notify={notify} close={() => setEdit(undefined)}/>}
+    {draftFor && <AttendedDraftForm scenario={draftFor} notify={notify} close={() => setDraftFor(undefined)}/>}
   </div>;
 }
 

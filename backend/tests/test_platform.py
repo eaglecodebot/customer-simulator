@@ -50,6 +50,8 @@ class StubAI:
             return httpx.Response(self.primary_status, headers=self.primary_headers, json={"error": "server detail must stay private"})
         if context == "Connection test.":
             data = "OK"
+        elif "human to review and send" in prompt:
+            data = json.dumps({"reply": "Could you tell me which details you need to check my request?"})
         elif "Review an authorized" in prompt:
             from app.schemas import METRICS
             data = json.dumps({"scores": dict.fromkeys(METRICS, 4), "strengths": ["Support explained the steps in #1."],
@@ -83,7 +85,7 @@ async def platform():
         pytest.skip("Set TEST_MONGODB_URI to a disposable MongoDB replica set")
     settings = Settings(
         mongodb_uri=uri, mongodb_database="simtest_" + identifier(), encryption_key=Fernet.generate_key().decode(),
-        dashboard_origin=ORIGIN, allowed_qa_origins=QA, admin_email="admin@example.test",
+        dashboard_origin=ORIGIN, allowed_qa_origins=QA + ",https://staging.example.test", admin_email="admin@example.test",
         admin_password=PASSWORD, local_dev=True,
     )
     accounts = StubAI()
@@ -217,6 +219,102 @@ async def eventually(operation, condition, timeout=10):
             if condition(result):
                 return result
             await asyncio.sleep(0.08)
+
+
+async def test_attended_draft_returns_text_without_starting_session(platform):
+    app, client, _, accounts = platform
+    blank_id = "f" * 32
+    body = {"stage": "agent", "support_message": "How may I help?", "customer_notes": "The user wants to check eligibility."}
+    await do(client, "POST", f"/scenarios/{blank_id}/attended-draft", body, status=401)
+    await sign_in(client)
+    accounts.primary_status = 200
+    await setup_providers(client)
+    selected = await scenario(client, "Review-only draft", known_facts=["The customer used their own account."])
+    path = f"/scenarios/{selected}/attended-draft"
+    await do(client, "POST", path, body, origin="https://another.example.test", status=403)
+    await do(client, "POST", path, body | {"support_message": "   "}, status=422)
+    await do(client, "POST", f"/scenarios/{blank_id}/attended-draft", body, status=404)
+    response = await do(client, "POST", path, body)
+    assert response.json() == {"reply": "Could you tell me which details you need to check my request?"}
+    request = json.loads(accounts.calls[-1]["context"])
+    assert request["stage"] == "agent" and request["support_message"] == body["support_message"]
+    assert request["scenario"]["known_facts"] == ["The customer used their own account."]
+    assert await app.state.db.browser_sessions.count_documents({}) == 0
+    assert await app.state.db.conversation_messages.count_documents({}) == 0
+    assert await app.state.db.api_usage.count_documents({"purpose": "attended_draft", "status": "ok"}) == 1
+
+
+async def test_automatic_intake_waits_for_sandbox_agent(platform):
+    app, client, port, accounts = platform
+    await sign_in(client)
+    accounts.primary_status = 200
+    await setup_providers(client)
+    selected = await scenario(client, "Approval", desired_outcome="Request a simulated refund.")
+    chat_id = "sandbox-window-1"
+    prefix = f"sandbox-intake:{chat_id}:"
+    purchase = {"dom_id": prefix + "purchase", "sender": "support", "text": "How did you purchase the test plan?"}
+    async with connect_device(port, await pair(client)) as ws:
+        target = identity(1) | {"chat_id": chat_id}
+        discovered = await send_event(ws, make_packet("SESSION_DISCOVERED", target, snapshot=[purchase]))
+        session_id = discovered["result"]["session_id"]
+        run = await activate(client, session_id, selected)
+
+        async def incoming(marker, text):
+            packet = make_packet("INCOMING_MESSAGE", target, session_id=session_id, conversation_id=run["conversation_id"],
+                                 line={"dom_id": prefix + marker, "sender": "support", "text": text})
+            assert (await send_event(ws, packet))["type"] == "ACK"
+
+        steps = [
+            ("Online", "support", "Describe what you need."),
+            ("Connect me to a support representative", "category", "What category?"),
+            ("Premium", "issue", "What happened?"),
+            ("Sandbox issue: Request a simulated refund.", "waiting", "We are waiting for a mock agent."),
+        ]
+        for number, (expected, marker, prompt) in enumerate(steps):
+            proposal = await offer(ws)
+            await claim(ws, proposal)
+            commit = await receive(ws, lambda frame: frame["type"] == "COMMIT_SEND")
+            assert commit["text"] == expected
+            assert (await receipt(ws, commit, f"intake-reply-{number}"))["type"] == "ACK"
+            await incoming(marker, prompt)
+
+        with pytest.raises(TimeoutError):
+            await receive(ws, lambda frame: frame["type"] == "OFFER_SEND", timeout=0.6)
+        assert accounts.calls == []
+        await incoming("agent", "The mock support agent has joined.")
+        proposal = await offer(ws)
+        await claim(ws, proposal)
+        commit = await receive(ws, lambda frame: frame["type"] == "COMMIT_SEND")
+        assert commit["text"] == "Please cancel my QA subscription."
+        assert len(accounts.calls) == 1
+        await receipt(ws, commit, "sandbox-reply")
+        assert await app.state.db.conversation_messages.count_documents({
+            "conversation_id": run["conversation_id"], "delivery_status": "sent",
+        }) == 5
+
+
+async def test_reserved_sandbox_markers_do_not_enable_automatic_actions_on_other_origins(platform):
+    app, client, port, accounts = platform
+    await sign_in(client)
+    accounts.primary_status = 200
+    await setup_providers(client)
+    selected = await scenario(client, "Approval", desired_outcome="Request a simulated refund.")
+    async with connect_device(port, await pair(client)) as ws:
+        target = identity(2) | {"chat_id": "sandbox-lookalike", "origin": "https://staging.example.test"}
+        reply = await send_event(ws, make_packet("SESSION_DISCOVERED", target, snapshot=[{
+            "dom_id": "sandbox-intake:sandbox-lookalike:purchase", "sender": "support", "text": "Purchase question",
+        }]))
+        run = await activate(client, reply["result"]["session_id"], selected)
+        message = await eventually(
+            lambda: app.state.db.conversation_messages.find_one({
+                "conversation_id": run["conversation_id"], "sender": "customer",
+            }),
+            bool,
+        )
+        assert message["delivery_status"] == "approval"
+        assert len(accounts.calls) == 1
+        with pytest.raises(TimeoutError):
+            await receive(ws, lambda frame: frame["type"] == "OFFER_SEND", timeout=0.6)
 
 
 async def test_authentication_keys_usage_model_and_quota(platform):

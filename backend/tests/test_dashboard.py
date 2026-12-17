@@ -43,6 +43,10 @@ async def test_dashboard_proxy_login_realtime_and_first_party_markup(platform):
             for mark in ("data-qa-authorized", "data-qa-conversation-id", "data-qa-message-id",
                          "data-qa-sender", "data-qa-input", "data-qa-send"):
                 assert mark in html
+            sandbox = await client.get("/qa/sandbox-window-1")
+            assert sandbox.is_success
+            assert "sandbox-intake:sandbox-window-1:purchase" in sandbox.text
+            assert "Sandbox intake chat" in sandbox.text
             assert (await client.post("/api/auth/logout", headers={"Origin": ORIGIN})).is_success
             assert (await client.get("/api/auth/me")).status_code == 401
     finally:

@@ -16,6 +16,11 @@ LOG = logging.getLogger(__name__)
 ACTIVE = {"active", "approval"}
 TERMINAL = {"completed", "stopped", "failed"}
 PENDING = ["queued", "approval", "claimed"]
+SANDBOX_INTAKE_REPLIES = {
+    "purchase": "Online",
+    "support": "Connect me to a support representative",
+    "category": "Premium",
+}
 SENSITIVE = re.compile(
     r"refund|reimburse|cancel|chargeback|payment|credit card|order (?:id|number)|passcode|password|"
     r"verification code|bank account|billing|purchase|delete (?:my |the )?account|"
@@ -66,6 +71,21 @@ def snapshot_context(lines, budget):
         budget -= len(encoded)
         selected.append(item)
     return list(reversed(selected))
+
+
+def sandbox_phase(current, run, lines, dashboard_origin):
+    if not run.get("sandbox_handoff") or current["origin"] != dashboard_origin:
+        return None
+    if run.get("sandbox_agent_joined"):
+        return "agent"
+    prefix = f"sandbox-intake:{current['chat_id']}:"
+    markers = [
+        line["dom_id"].removeprefix(prefix)
+        for line in lines if line["sender"] == "support" and line.get("dom_id", "").startswith(prefix)
+    ]
+    if "agent" in markers:
+        return "agent"
+    return markers[-1] if markers and markers[-1] in (*SANDBOX_INTAKE_REPLIES, "issue") else "waiting"
 
 
 class Runtime:
@@ -280,12 +300,20 @@ class Runtime:
         snapshot = public(scenario)
         snapshot["variation"] = variation or ""
         baseline = current.get("snapshot", [])
+        sandbox_handoff = (
+            current["origin"] == self.settings.dashboard_origin
+            and current["chat_id"].startswith("sandbox-")
+            and len(baseline) == 1
+            and baseline[0]["sender"] == "support"
+            and baseline[0]["dom_id"] == f"sandbox-intake:{current['chat_id']}:purchase"
+        )
         conversation = {
             "conversation_id": run, "session_id": current["session_id"], "scenario_id": scenario["scenario_id"],
             "scenario": snapshot, "customer_objective": scenario["desired_outcome"], "known_customer_facts": scenario["known_facts"],
             "conversation_state": {}, "start_time": started, "end_time": None, "status": "active",
             "resolution_status": "open", "resolution_evidence": None, "last_sequence": 0,
             "processed_sequence": 0, "draft_requested": not baseline, "evaluation_status": "idle", "providers_used": [],
+            "sandbox_handoff": sandbox_handoff,
         }
 
         async def write(txn):
@@ -701,21 +729,30 @@ class Runtime:
         lines = list(reversed(await self.db.conversation_messages.find({
             "conversation_id": conversation_id, "delivery_status": {"$in": ["historic", "observed", "sent", "operator_confirmed"]},
         }).sort("sequence_number", -1).limit(60).to_list()))
-        context = json.dumps({
-            "scenario": scenario, "state": run["conversation_state"],
-            "transcript": snapshot_context(lines, 14500),
-        }, ensure_ascii=False, default=str)
-        try:
-            result = await self.router.generate(
-                DRAFT_PROMPT, context, Draft, conversation_id, scenario.get("provider_id"), "chat",
-            )
-        except ProviderError as error:
-            async with self.guard:
-                check = await self.find(current["session_id"])
-                if check["revision"] == current["revision"]:
-                    await self.transition(check, "paused", f"AI provider: {error.category}")
-            return
-        draft = result.value
+        phase = sandbox_phase(current, run, lines, self.settings.dashboard_origin)
+        provider_id, model_id, token_usage = None, "sandbox-intake", {}
+        if phase in {None, "agent"}:
+            context = json.dumps({
+                "scenario": scenario, "state": run["conversation_state"],
+                "transcript": snapshot_context(lines, 14500),
+            }, ensure_ascii=False, default=str)
+            try:
+                result = await self.router.generate(
+                    DRAFT_PROMPT, context, Draft, conversation_id, scenario.get("provider_id"), "chat",
+                )
+            except ProviderError as error:
+                async with self.guard:
+                    check = await self.find(current["session_id"])
+                    if check["revision"] == current["revision"]:
+                        await self.transition(check, "paused", f"AI provider: {error.category}")
+                return
+            draft = result.value
+            provider_id, model_id, token_usage = result.provider_id, result.model_id, result.token_usage
+        elif phase == "issue":
+            summary = " ".join((scenario["desired_outcome"] or scenario["natural_language_instruction"]).split())
+            draft = Draft(reply="Sandbox issue: " + summary[:600])
+        else:
+            draft = Draft(reply=SANDBOX_INTAKE_REPLIES.get(phase, ""))
         async with self.guard:
             check = await self.find(current["session_id"])
             latest = await self.db.conversations.find_one({"conversation_id": conversation_id})
@@ -731,9 +768,10 @@ class Runtime:
             reply = draft.reply.strip()
             previous_replies = {" ".join(line["message_text"].casefold().split()) for line in lines if line["sender"] == "customer"}
             duplicate = " ".join(reply.casefold().split()) in previous_replies
-            approval = bool(reply and (scenario["approval_every_message"] or draft.requires_approval or SENSITIVE.search(
+            sensitive = draft.requires_approval or SENSITIVE.search(
                 " ".join([reply, scenario["natural_language_instruction"], scenario["desired_outcome"]]),
-            )))
+            )
+            approval = bool(reply and (scenario["approval_every_message"] or (phase is None and sensitive)))
 
             allowed_facts = [scenario["natural_language_instruction"], *scenario["known_facts"]]
             carried_facts = run.get("known_customer_facts", [])
@@ -752,9 +790,13 @@ class Runtime:
                 }
                 if not reply or duplicate:
                     fields["processed_sequence"] = run["last_sequence"]
+                if phase == "agent":
+                    fields["sandbox_agent_joined"] = True
+                updates = {"$set": fields}
+                if provider_id:
+                    updates["$addToSet"] = {"providers_used": provider_id}
                 await self.db.conversations.update_one(
-                    {"conversation_id": conversation_id}, {"$set": fields, "$addToSet": {"providers_used": result.provider_id}},
-                    session=txn,
+                    {"conversation_id": conversation_id}, updates, session=txn,
                 )
                 if not reply or duplicate:
                     return
@@ -764,12 +806,12 @@ class Runtime:
                     "message_id": message_id, "conversation_id": conversation_id, "session_id": current["session_id"],
                     "sender": "customer", "message_text": reply, "timestamp": now(), "sequence_number": sequence,
                     "idempotency_key": f"draft:{message_id}", "delivery_status": "approval" if approval else "queued",
-                    "provider_id": result.provider_id, "model_id": result.model_id, "token_usage": result.token_usage,
+                    "provider_id": provider_id, "model_id": model_id, "token_usage": token_usage,
                     "source_sequence": run["last_sequence"], "finish": resolution != "open",
                     "ready_at": now() + timedelta(seconds=scenario["response_delay"]),
                 }, session=txn)
                 await self.db.browser_sessions.update_one(
-                    {"_id": current["_id"]}, {"$set": {"provider_id": result.provider_id, "updated_at": now()}}, session=txn,
+                    {"_id": current["_id"]}, {"$set": {"provider_id": provider_id, "updated_at": now()}}, session=txn,
                 )
 
             await self.transaction(write)
@@ -777,7 +819,7 @@ class Runtime:
                 await self.transition(check, "approval", "Human approval required")
             elif (not reply or duplicate) and resolution != "open":
                 await self.transition(check, "completed", "Support confirmed the outcome")
-            elif not reply or duplicate:
+            elif phase != "waiting" and (not reply or duplicate):
                 await self.transition(check, "paused", "Customer needs more information" if draft.wait_for_info else "No new reply")
         await self.changed()
 

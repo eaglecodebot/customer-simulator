@@ -81,6 +81,16 @@ class Scenario(Strict):
     provider_id: AppID | None = None
 
 
+class AttendedDraftRequest(Strict):
+    support_message: Text
+    customer_notes: str = Field("", max_length=3500)
+    stage: Literal["intake", "agent"]
+
+
+class AttendedDraftReply(Strict):
+    reply: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1500)]
+
+
 class SessionAction(Strict):
     action: Literal["start", "pause", "resume", "stop", "restart", "takeover"]
     scenario_id: AppID | None = None
