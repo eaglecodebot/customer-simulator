@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Customer Simulator settings</title><link rel="stylesheet" href="ui.css"></head>
+<body><main class="options">
+<header><span class="mark">CS</span><div><h1>Customer Simulator</h1><p>Connect this Chrome installation to your QA workspace.</p></div></header>
+<form id="pair">
+<label>Backend address<input id="backend" type="url" required placeholder="https://api.example.com"></label>
+<label>Authorized chat origin<input id="origin" type="url" required placeholder="https://support-qa.example.com"></label>
+<label>Device label<input id="label" required maxlength="120" value="Chrome"></label>
+<label>One-time pairing code<input id="code" type="password" required autocomplete="off" minlength="24" maxlength="160"></label>
+<button type="submit">Pair Chrome</button>
+</form>
+<p role="status" id="status"></p>
+<p class="extension-id">Extension ID <code id="extension-id"></code></p>
+</main><script type="module" src="options.js"></script></body>
+</html>

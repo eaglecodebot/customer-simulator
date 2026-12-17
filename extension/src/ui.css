@@ -1,0 +1,10 @@
+:root{color-scheme:light;font:14px/1.5 system-ui,sans-serif;color:#18233b;background:#f4f7fc}
+body{margin:0}.options{max-width:510px;margin:7vh auto;padding:28px;background:white;border:1px solid #dce4ef;border-radius:20px}
+header{display:flex;align-items:center;gap:12px;margin-bottom:20px}h1{margin:0;font-size:20px;letter-spacing:-.03em}
+p{margin:.25rem 0;color:#4b5d78}.mark{display:grid;place-items:center;width:42px;height:42px;border-radius:12px;background:#163aae;color:white;font-weight:750}
+label{display:grid;gap:5px;margin-bottom:14px;font-weight:650}
+input{box-sizing:border-box;width:100%;padding:10px;border:1px solid #cbd6e8;border-radius:8px;font:inherit}
+button{border:0;border-radius:8px;padding:9px 12px;background:#234bd4;color:white;cursor:pointer;font:inherit;font-weight:700}
+button:disabled{opacity:.6;cursor:wait}.secondary{background:#e4ecfa;color:#1c3561}.danger{background:#a1263b}.popup main{width:270px;padding:16px}
+.popup button{display:block;width:100%;margin-top:8px}.popup button[hidden]{display:none}.extension-id{margin-top:14px;font-size:12px}
+#status{margin-top:12px}
